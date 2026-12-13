@@ -21,6 +21,7 @@ import static org.junit.Assert.fail;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URL;
 import java.util.ArrayList;
@@ -58,6 +59,7 @@ import org.apache.activemq.EmbeddedBrokerTestSupport;
 import org.apache.activemq.RedeliveryPolicy;
 import org.apache.activemq.broker.BrokerService;
 import org.apache.activemq.broker.region.BaseDestination;
+import org.apache.activemq.broker.region.RegionBroker;
 import org.apache.activemq.broker.region.policy.PolicyEntry;
 import org.apache.activemq.broker.region.policy.PolicyMap;
 import org.apache.activemq.broker.region.policy.SharedDeadLetterStrategy;
@@ -70,6 +72,8 @@ import org.apache.activemq.util.Wait;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.MutablePropertyValues;
+import org.springframework.validation.DataBinder;
 
 import junit.textui.TestRunner;
 
@@ -2071,6 +2075,66 @@ public class MBeanTest extends EmbeddedBrokerTestSupport {
             assertEquals("URI can't contain more than 5 nested composite URIs", e.getMessage());
         }
 
+    }
+
+    // Test to verify the broker name of the region broker can't be changed through
+    // bean property binding (as done by the web console) to bypass the broker name
+    // validation and inject options into the VM transport URI used to send messages
+    public void testBrokerNameInjectionThroughPropertyBindingBlocked() throws Exception {
+        ObjectName brokerName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost");
+        BrokerViewMBean brokerView = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, brokerName, BrokerViewMBean.class, true);
+        brokerView.addQueue(getDestinationString());
+
+        ObjectName queueViewMBeanName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=" + getDestinationString());
+        final QueueViewMBean queue = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, queueViewMBeanName, QueueViewMBean.class, true);
+
+        // Try to bind a malicious broker name directly on the region broker
+        MutablePropertyValues values = new MutablePropertyValues();
+        values.add("regionBroker.brokerName", "evil?create=false");
+        new DataBinder(broker).bind(values);
+
+        // The broker name must still be the validated name of the broker service
+        assertEquals("localhost", broker.getRegionBroker().getBrokerName());
+        assertEquals("localhost", brokerView.getBrokerName());
+
+        // Sending must still go to this broker over its own VM connector URI
+        assertNotNull(queue.sendTextMessage("message 1"));
+        assertTrue("message should be on the queue", Wait.waitFor(new Wait.Condition() {
+            @Override
+            public boolean isSatisified() throws Exception {
+                return queue.getQueueSize() == 1;
+            }
+        }));
+    }
+
+    // Test to verify sending a text message through the destination MBean uses the
+    // VM connector URI of the broker and does not build the URI from the broker name
+    public void testSendTextMessageUsesVmConnectorUri() throws Exception {
+        ObjectName brokerName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost");
+        BrokerViewMBean brokerView = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, brokerName, BrokerViewMBean.class, true);
+        brokerView.addQueue(getDestinationString());
+
+        ObjectName queueViewMBeanName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=" + getDestinationString());
+        final QueueViewMBean queue = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, queueViewMBeanName, QueueViewMBean.class, true);
+
+        // Simulate a tainted region broker name that would inject VM transport options
+        RegionBroker regionBroker = (RegionBroker) broker.getRegionBroker();
+        Field brokerNameField = RegionBroker.class.getDeclaredField("brokerName");
+        brokerNameField.setAccessible(true);
+        Object originalBrokerName = brokerNameField.get(regionBroker);
+        brokerNameField.set(regionBroker, "evil?create=false");
+        try {
+            assertNotNull(queue.sendTextMessage("message 1"));
+        } finally {
+            brokerNameField.set(regionBroker, originalBrokerName);
+        }
+
+        assertTrue("message should be on the queue", Wait.waitFor(new Wait.Condition() {
+            @Override
+            public boolean isSatisified() throws Exception {
+                return queue.getQueueSize() == 1;
+            }
+        }));
     }
 
 }
